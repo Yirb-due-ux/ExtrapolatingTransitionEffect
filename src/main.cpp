@@ -24,7 +24,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterfac
 {
     info->infoVersion = SKSE::PluginInfo::kVersion;
     info->name = "ExtrapolatingTransitionEffect";
-    info->version = REL::Version{0, 3, 0, 0}.pack();
+    info->version = REL::Version{0, 3, 1, 0}.pack();
     return !skse->IsEditor() && skse->RuntimeVersion() == SKSE::RUNTIME_SSE_1_5_97;
 }
 
@@ -90,8 +90,7 @@ namespace
         std::size_t boneCount{};
         float prefix{}, blendDuration{};
         bool enabled{}, fromActive{true}, first{}, ready{};
-        // Pad the scalar tail to the alignment of the pose storage.
-        std::byte tailPadding[alignof(Transform) - 2 * sizeof(float) - 4 * sizeof(bool)]{};
+        XTE::PoseMask sourceMask;
     };
     static_assert(std::is_nothrow_destructible_v<State>);
     static_assert(kEffectSize % alignof(State) == 0 && kEffectSize + sizeof(State) < 0x7FFF);
@@ -374,6 +373,7 @@ namespace
             state.pose[i] = next;
         }
         if (stable) stable->sourceSampleTime = elapsed;
+        state.sourceMask.Capture(pose);
         state.ready = true;
     }
 
@@ -418,11 +418,12 @@ namespace
         } else {
             for (std::size_t i = 0; i < state.boneCount; ++i) state.pose[i] = XTE::Compose(state.delta[i], state.pose[i]);
         }
-        auto mask = sourcePose.Mask();
+        auto fromMask = state.sourceMask.Borrow(state.boneCount);
+        auto toMask = sourcePose.Mask();
         auto outMask = destination.Mask();
         auto* destinationPose = reinterpret_cast<RE::hkQsTransform*>(destination.data);
-        Output::BlendPoses(reinterpret_cast<const RE::hkQsTransform*>(predicted), &mask,
-            reinterpret_cast<const RE::hkQsTransform*>(sourcePose.data), &mask,
+        Output::BlendPoses(reinterpret_cast<const RE::hkQsTransform*>(predicted), &fromMask,
+            reinterpret_cast<const RE::hkQsTransform*>(sourcePose.data), &toMask,
             static_cast<std::int32_t>(state.boneCount), weight, destinationPose, &outMask);
         if (stable && replaceRotation.any()) {
             for (std::size_t i = 0; i < state.boneCount; ++i) {
@@ -531,7 +532,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
     }
     SKSE::Init(skse, false);
     configuredMode = LoadMode();
-    Log("XTE 0.3.0 Skyrim {}", skse->RuntimeVersion().string());
+    Log("XTE 0.3.1 Skyrim {}", skse->RuntimeVersion().string());
     const auto messaging = SKSE::GetMessagingInterface();
     return messaging && messaging->RegisterListener("SKSE", OnMessage);
 }

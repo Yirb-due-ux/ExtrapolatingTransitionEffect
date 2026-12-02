@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <SKSE/Impl/PCH.h>
 #include <RE/H/hkBitField.h>
 #include <RE/H/hkbGeneratorOutput.h>
@@ -41,6 +43,28 @@ namespace XTE
             if (index >= count || !hasBoneMask) return false;
             const auto mask = Mask();
             return mask.Test(count) || mask.Test(index);
+        }
+    };
+
+    // Keep the sampled source bones valid while the incoming clip is still binding.
+    struct PoseMask
+    {
+        std::array<std::uint32_t, kMaxBones / 32 + 1> words{};
+
+        void Capture(const Track& pose) noexcept
+        {
+            const auto mask = pose.Mask();
+            if (pose.fraction > 0.f) {
+                std::copy_n(mask.words.data(), mask.words.size(), words.data());
+            } else {
+                words.fill(0);
+            }
+        }
+
+        RE::hkBitField Borrow(std::size_t count) noexcept
+        {
+            return RE::hkBitField::Borrow(words.data(), static_cast<std::int32_t>(count / 32 + 1),
+                static_cast<std::int32_t>(count + 1));
         }
     };
 
