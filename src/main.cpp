@@ -24,7 +24,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterfac
 {
     info->infoVersion = SKSE::PluginInfo::kVersion;
     info->name = "ExtrapolatingTransitionEffect";
-    info->version = REL::Version{0, 3, 1, 0}.pack();
+    info->version = REL::Version{0, 3, 2, 0}.pack();
     return !skse->IsEditor() && skse->RuntimeVersion() == SKSE::RUNTIME_SSE_1_5_97;
 }
 
@@ -123,14 +123,6 @@ namespace
         catch (const std::exception&) {}
     }
 
-    bool PlayerGraph(const Context& context) noexcept
-    {
-        if (!context.character) return false;
-        const auto* graph = RE::BShkbAnimationGraph::FromCharacterInstance(*context.character);
-        auto* player = RE::PlayerCharacter::GetSingleton();
-        return player && graph->holder == player;
-    }
-
     const RE::hkbNodeInfo* ActiveNode(const Graph* graph, const RE::hkbNode* node) noexcept
     {
         if (!graph || !graph->activeNodes || !node) return nullptr;
@@ -221,7 +213,8 @@ namespace
         Chained<Lifecycle>(Slot::activate)(effect, context);
         auto& state = Extension(effect);
         const auto mode = configuredMode;
-        state.enabled = mode != Mode::vanilla && PlayerGraph(context) && effect->fromGenerator && effect->toGenerator;
+        const bool hasEndpoints = effect->fromGenerator && effect->toGenerator;
+        state.enabled = mode != Mode::vanilla && context.character && context.character->behaviorGraph && hasEndpoints;
         state.stable.reset(state.enabled && mode == Mode::stabilized ? new (std::nothrow) Stabilization : nullptr);
         if (state.enabled && mode == Mode::stabilized && !state.stable) {
             state.enabled = false;
@@ -335,38 +328,56 @@ namespace
         return state.fromActive && effect->timeInTransition == 0;
     }
 
+    bool CanCapturePose(const State& state, const XTE::Track& pose, const RE::hkBitField& firstMask) noexcept
+    {
+        const bool fullFirstPose = firstMask.Test(pose.count);
+        bool hasBone = false;
+        for (std::size_t i = 0; i < pose.count; ++i) {
+            if (!pose.Has(i)) continue;
+            hasBone = true;
+            const bool hadBone = fullFirstPose || firstMask.Test(i);
+            if (state.stable) {
+                if (!XTE::ValidPose(pose.At(i))) return false;
+                if (hadBone && !XTE::ValidPose(state.pose[i])) return false;
+            } else if (hadBone) {
+                const auto& scale = state.pose[i].scale;
+                if (scale.x == 0 || scale.y == 0 || scale.z == 0) return false;
+            }
+        }
+        return hasBone;
+    }
+
     void CaptureSource(State& state, const Output& input, float elapsed, float timeOffset) noexcept
     {
         const auto pose = QsTrack(input, TrackId::kPose);
         auto* stable = state.stable.get();
-        if (stable && (timeOffset != 0 || !std::isfinite(elapsed) || !pose.count || pose.fraction <= 0)) return;
+        if (!pose.count || !(pose.fraction > 0)) return;
+        if (stable && (timeOffset != 0 || !std::isfinite(elapsed))) return;
         if (!state.first) {
-            if (stable) {
-                for (std::size_t i = 0; i < pose.count; ++i) if (!pose.Has(i)) return;
-                stable->sourceSampleTime = elapsed;
-            }
+            if (stable) stable->sourceSampleTime = elapsed;
             state.world = TrackValue(QsTrack(input, TrackId::kWorldFromModel));
             state.first = true;
             state.boneCount = pose.count;
-            if (pose.count) std::memcpy(state.pose.data(), pose.data, pose.count * sizeof(Transform));
+            std::memcpy(state.pose.data(), pose.data, pose.count * sizeof(Transform));
+            state.sourceMask.Capture(pose);
             return;
         }
         if (state.ready) return;
         state.motion = TrackValue(QsTrack(input, TrackId::kExtractedMotion));
-        if (!pose.count || pose.count != state.boneCount) return;
+        if (pose.count != state.boneCount) return;
         const float interval = stable ? elapsed - stable->sourceSampleTime : 0;
         if (stable && interval <= 1e-6f) return;
+        const auto firstMask = state.sourceMask.Borrow(pose.count);
+        if (!CanCapturePose(state, pose, firstMask)) return;
+        const bool fullFirstPose = firstMask.Test(pose.count);
         for (std::size_t i = 0; i < pose.count; ++i) {
-            if (stable) {
-                if (!pose.Has(i) || !XTE::ValidPose(state.pose[i]) || !XTE::ValidPose(pose.At(i))) return;
-            } else {
-                const auto& s = state.pose[i].scale;
-                if (s.x == 0 || s.y == 0 || s.z == 0) return;
-            }
-        }
-        for (std::size_t i = 0; i < pose.count; ++i) {
+            if (!pose.Has(i)) continue;
             auto next = pose.At(i);
-            if (stable) {
+            if (!fullFirstPose && !firstMask.Test(i)) {
+                // A bone that became valid in the second sample has a pose but no measured delta.
+                state.delta[i] = XTE::identity;
+                if (stable) stable->stepRates[i] = 0;
+            } else if (stable) {
                 state.delta[i] = XTE::StabilizedDelta(state.pose[i], next);
                 stable->stepRates[i] = XTE::PredictionStepRate(state.delta[i], next, interval);
             } else state.delta[i] = XTE::Relative(state.pose[i], next);
@@ -384,15 +395,17 @@ namespace
         const auto destination = QsTrack(output, TrackId::kPose);
         if (!state.ready || destination.count != state.boneCount || sourcePose.count != state.boneCount) return;
         const float duration = effect->timeInTransition + effect->timeRemaining;
-        float weight = duration != 0 ? (std::min)(effect->timeInTransition + timeOffset, duration) / duration : 0;
+        const float progress = duration != 0 ? (std::min)(effect->timeInTransition + timeOffset, duration) / duration : 0;
+        const float weight = RE::hkbBlendCurveUtils::EvaluateBlendCurve(effect->blendCurve.get(), progress);
+        auto fromMask = state.sourceMask.Borrow(state.boneCount);
+        const bool fullFromPose = fromMask.Test(state.boneCount);
         const Transform* predicted = state.pose.data();
         std::bitset<kMaxBones> replaceRotation;
         auto* stable = state.stable.get();
         if (stable) {
             const float clock = state.prefix + effect->timeInTransition + timeOffset - stable->sourceSampleTime;
-            if (!std::isfinite(clock) || !std::isfinite(weight)) return;
+            if (!std::isfinite(clock) || !std::isfinite(progress)) return;
             const float age = (std::max)(0.0f, clock);
-            weight = std::clamp(weight, 0.0f, 1.0f);
             const bool commit = timeOffset == 0 && age > stable->lastRotationAge;
             const auto* graph = context.character ? context.character->behaviorGraph.get() : nullptr;
             const auto* toSync = commit && stable->goalAge < 0 && weight > 0 && sourcePose.fraction > 0 && graph ?
@@ -400,6 +413,7 @@ namespace
             const bool latchGoal = toSync && toSync->duration > 0;
             if (latchGoal) stable->goalAge = age;
             for (std::size_t i = 0; i < state.boneCount; ++i) {
+                if (!fullFromPose && !fromMask.Test(i)) continue;
                 const bool validTarget = sourcePose.Has(i);
                 const auto target = validTarget ? sourcePose.At(i) : XTE::identity;
                 const auto& delta = state.delta[i];
@@ -416,9 +430,11 @@ namespace
             if (commit) stable->lastRotationAge = age;
             predicted = stable->predicted.data();
         } else {
-            for (std::size_t i = 0; i < state.boneCount; ++i) state.pose[i] = XTE::Compose(state.delta[i], state.pose[i]);
+            for (std::size_t i = 0; i < state.boneCount; ++i) {
+                if (!fullFromPose && !fromMask.Test(i)) continue;
+                state.pose[i] = XTE::Compose(state.delta[i], state.pose[i]);
+            }
         }
-        auto fromMask = state.sourceMask.Borrow(state.boneCount);
         auto toMask = sourcePose.Mask();
         auto outMask = destination.Mask();
         auto* destinationPose = reinterpret_cast<RE::hkQsTransform*>(destination.data);
@@ -532,7 +548,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
     }
     SKSE::Init(skse, false);
     configuredMode = LoadMode();
-    Log("XTE 0.3.1 Skyrim {}", skse->RuntimeVersion().string());
+    Log("XTE 0.3.2 Skyrim {}", skse->RuntimeVersion().string());
     const auto messaging = SKSE::GetMessagingInterface();
     return messaging && messaging->RegisterListener("SKSE", OnMessage);
 }
